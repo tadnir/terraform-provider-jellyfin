@@ -8,15 +8,20 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-jsontypes/jsontypes"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
@@ -24,8 +29,14 @@ import (
 )
 
 var (
-	_ resource.Resource                = &PluginConfigurationResource{}
-	_ resource.ResourceWithImportState = &PluginConfigurationResource{}
+	_ resource.Resource                   = &PluginConfigurationResource{}
+	_ resource.ResourceWithImportState    = &PluginConfigurationResource{}
+	_ resource.ResourceWithValidateConfig = &PluginConfigurationResource{}
+)
+
+const (
+	pluginConfigurationWriteOnly        = "configuration_json_wo"
+	pluginConfigurationWriteOnlyVersion = "configuration_json_wo_version"
 )
 
 // NewPluginConfigurationResource creates a new plugin configuration resource.
@@ -43,6 +54,9 @@ type PluginConfigurationResourceModel struct {
 	ID            types.String         `tfsdk:"id"`
 	PluginID      types.String         `tfsdk:"plugin_id"`
 	Configuration jsontypes.Normalized `tfsdk:"configuration_json"`
+	Merge         types.Bool           `tfsdk:"merge"`
+	WriteOnly     types.String         `tfsdk:"configuration_json_wo"`
+	WOVersion     types.Int64          `tfsdk:"configuration_json_wo_version"`
 }
 
 func (r *PluginConfigurationResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -83,16 +97,64 @@ func (r *PluginConfigurationResource) Schema(_ context.Context, _ resource.Schem
 				Required:   true,
 				CustomType: jsontypes.NormalizedType{},
 			},
+			"merge": schema.BoolAttribute{
+				Description:         mergeDescription,
+				MarkdownDescription: mergeDescription,
+				Optional:            true,
+				Computed:            true,
+				Default:             booldefault.StaticBool(false),
+			},
+			pluginConfigurationWriteOnly: schema.StringAttribute{
+				Description:         writeOnlyConfigurationDescription,
+				MarkdownDescription: writeOnlyConfigurationDescription,
+				Optional:            true,
+				Sensitive:           true,
+				WriteOnly:           true,
+				Validators: []validator.String{
+					stringvalidator.AlsoRequires(path.MatchRoot(pluginConfigurationWriteOnlyVersion)),
+				},
+			},
+			pluginConfigurationWriteOnlyVersion: woVersionAttribute(pluginConfigurationWriteOnly),
 		},
 	}
 }
+
+const mergeDescription = "Whether to merge `configuration_json` into the configuration the plugin has instead of replacing it. " +
+	"When true, each write reads the plugin's configuration, sets the keys `configuration_json` and `configuration_json_wo` name, " +
+	"object by object, and posts the result, so keys Terraform does not manage, such as those set on the plugin's page, are kept. " +
+	"A list is set as a whole. Defaults to false."
+
+const writeOnlyConfigurationDescription = "Write-only JSON object merged into `configuration_json` on every write, never stored in plan or state, " +
+	"for keys that hold secrets such as a client secret. Nested objects merge key by key, so it can name only the secret inside an object " +
+	"`configuration_json` also sets. It must not set a key `configuration_json` sets to a value other than an object. " +
+	"Change `configuration_json_wo_version` to send a new value when nothing else changes." +
+	" Terraform cannot read the stored value back, so it does not see a change made outside Terraform. Requires Terraform 1.11 or later."
 
 func (r *PluginConfigurationResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
 	r.client = configuredClient(req.ProviderData, "Resource", &resp.Diagnostics)
 }
 
+// ValidateConfig checks that the configuration and its write-only part are
+// JSON objects that do not set the same value, once both are known.
+func (r *PluginConfigurationResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var data PluginConfigurationResourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if data.Configuration.IsNull() || data.Configuration.IsUnknown() || data.WriteOnly.IsUnknown() {
+		return
+	}
+	if data.WriteOnly.IsNull() && (data.Merge.IsNull() || data.Merge.IsUnknown() || !data.Merge.ValueBool()) {
+		return
+	}
+	if _, err := combinedConfiguration(data.Configuration.ValueString(), data.WriteOnly.ValueString()); err != nil {
+		resp.Diagnostics.AddError("Invalid plugin configuration", err.Error())
+	}
+}
+
 func (r *PluginConfigurationResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
-	r.write(ctx, req.Plan, &resp.Diagnostics, &resp.State)
+	r.write(ctx, req.Plan, req.Config, &resp.Diagnostics, &resp.State)
 }
 
 func (r *PluginConfigurationResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -126,19 +188,32 @@ func (r *PluginConfigurationResource) Read(ctx context.Context, req resource.Rea
 }
 
 func (r *PluginConfigurationResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	r.write(ctx, req.Plan, &resp.Diagnostics, &resp.State)
+	r.write(ctx, req.Plan, req.Config, &resp.Diagnostics, &resp.State)
 }
 
-// write posts the planned configuration and reads back what the server keeps
-// of it.
-func (r *PluginConfigurationResource) write(ctx context.Context, plan tfsdk.Plan, diags *diag.Diagnostics, state *tfsdk.State) {
+// write posts the planned configuration, with the write-only part from the
+// configuration merged in and, in merge mode, over what the plugin has, then
+// reads back what the server keeps of the keys configuration_json names.
+func (r *PluginConfigurationResource) write(ctx context.Context, plan tfsdk.Plan, config tfsdk.Config, diags *diag.Diagnostics, state *tfsdk.State) {
 	var data PluginConfigurationResourceModel
 	diags.Append(plan.Get(ctx, &data)...)
 	if diags.HasError() {
 		return
 	}
+	var writeOnly types.String
+	if !config.Raw.IsNull() {
+		diags.Append(config.GetAttribute(ctx, path.Root(pluginConfigurationWriteOnly), &writeOnly)...)
+		if diags.HasError() {
+			return
+		}
+	}
 
-	if err := r.client.UpdatePluginConfiguration(ctx, data.PluginID.ValueString(), data.Configuration.ValueString()); err != nil {
+	body, err := r.body(ctx, data, writeOnly.ValueString())
+	if err != nil {
+		diags.AddError("Failed to update plugin configuration", err.Error())
+		return
+	}
+	if err := r.client.UpdatePluginConfiguration(ctx, data.PluginID.ValueString(), body); err != nil {
 		diags.AddError("Failed to update plugin configuration", err.Error())
 		return
 	}
@@ -157,6 +232,104 @@ func (r *PluginConfigurationResource) write(ctx context.Context, plan tfsdk.Plan
 	data.ID = data.PluginID
 
 	diags.Append(state.Set(ctx, &data)...)
+}
+
+// body returns the JSON to post: configuration_json, with the write-only
+// part merged in and, in merge mode, merged over what the plugin has.
+func (r *PluginConfigurationResource) body(ctx context.Context, data PluginConfigurationResourceModel, writeOnly string) (string, error) {
+	if writeOnly == "" && !data.Merge.ValueBool() {
+		return data.Configuration.ValueString(), nil
+	}
+	combined, err := combinedConfiguration(data.Configuration.ValueString(), writeOnly)
+	if err != nil {
+		return "", err
+	}
+	if data.Merge.ValueBool() {
+		served, err := r.client.GetPluginConfiguration(ctx, data.PluginID.ValueString())
+		if err != nil {
+			return "", err
+		}
+		current, err := decodeObject(served)
+		if err != nil {
+			return "", fmt.Errorf("parsing the served configuration: %w", err)
+		}
+		combined = mergeObjects(current, combined)
+	}
+	b, err := json.Marshal(combined)
+	return string(b), err
+}
+
+// combinedConfiguration merges the write-only JSON object into the
+// configuration object. The write-only part may add keys at any depth but
+// must not set a key the configuration sets to a value other than an object,
+// or that value would be read back into state.
+func combinedConfiguration(configuration, writeOnly string) (map[string]any, error) {
+	base, err := decodeObject(configuration)
+	if err != nil {
+		return nil, fmt.Errorf("parsing configuration_json: %w", err)
+	}
+	if writeOnly == "" {
+		return base, nil
+	}
+	extra, err := decodeObject(writeOnly)
+	if err != nil {
+		return nil, fmt.Errorf("parsing %s: %w", pluginConfigurationWriteOnly, err)
+	}
+	if key := overlap(base, extra, ""); key != "" {
+		return nil, fmt.Errorf("%s sets %q, which configuration_json also sets", pluginConfigurationWriteOnly, key)
+	}
+	return mergeObjects(base, extra), nil
+}
+
+func decodeObject(raw string) (map[string]any, error) {
+	v, err := decodeJSON(raw)
+	if err != nil {
+		return nil, err
+	}
+	m, ok := v.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("want a JSON object, got %T", v)
+	}
+	return m, nil
+}
+
+// overlap returns the dotted path of the first key both objects set, other
+// than one both set to an object, or "" when there is none.
+func overlap(a, b map[string]any, prefix string) string {
+	for _, k := range slices.Sorted(maps.Keys(b)) {
+		av, ok := a[k]
+		if !ok {
+			continue
+		}
+		am, aObject := av.(map[string]any)
+		bm, bObject := b[k].(map[string]any)
+		if !aObject || !bObject {
+			return prefix + k
+		}
+		if key := overlap(am, bm, prefix+k+"."); key != "" {
+			return key
+		}
+	}
+	return ""
+}
+
+// mergeObjects returns base with over set on it, object by object; any other
+// value in over, a list included, replaces the one in base.
+func mergeObjects(base, over map[string]any) map[string]any {
+	out := maps.Clone(base)
+	if out == nil {
+		out = map[string]any{}
+	}
+	for k, v := range over {
+		vm, vObject := v.(map[string]any)
+		bm, bObject := out[k].(map[string]any)
+		if vObject && bObject {
+			out[k] = mergeObjects(bm, vm)
+			continue
+		}
+		out[k] = v
+	}
+	return out
 }
 
 // servedConfiguration returns the normalized configuration served holds,

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `jellyfin_plugin_configuration`: `merge`, which merges `configuration_json` into the plugin's current configuration instead of replacing it, so keys set outside Terraform are kept.
+- `jellyfin_plugin_configuration`: write-only `configuration_json_wo` and `configuration_json_wo_version`, a JSON object merged into `configuration_json` on every write and never stored in plan or state, for secrets such as an OIDC client secret (Terraform 1.11+).
+
 ## [0.9.0] - 2026-11-04
 
 ### Changed
