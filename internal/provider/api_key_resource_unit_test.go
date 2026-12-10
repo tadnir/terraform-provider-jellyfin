@@ -49,6 +49,8 @@ func TestAPIKeyImportState(t *testing.T) {
 		"by access token":                  {importID: "tok-sonarr", wantToken: "tok-sonarr", wantName: "Sonarr"},
 		"by access token of a shared name": {importID: "tok-west", wantToken: "tok-west", wantName: "Grafana"},
 		"by unique app name":               {importID: "Sonarr", wantToken: "tok-sonarr", wantName: "Sonarr"},
+		"by sha256":                        {importID: "sha256:" + apiKeySHA256("tok-west"), wantToken: "tok-west", wantName: "Grafana"},
+		"by unknown sha256":                {importID: "sha256:" + apiKeySHA256("nope"), wantError: "No API key has an access token with the SHA-256 " + apiKeySHA256("nope") + "."},
 		"by shared app name":               {importID: "Grafana", wantError: `2 API keys have the app name "Grafana". Import one of them by its access token.`},
 		"by app name in another case":      {importID: "sonarr", wantError: `No API key has "sonarr" as its access token or app name.`},
 		"by unknown ID":                    {importID: "missing", wantError: `No API key has "missing" as its access token or app name.`},
@@ -83,8 +85,16 @@ func TestAPIKeyImportState(t *testing.T) {
 			if d := resp.State.Get(ctx, &got); d.HasError() {
 				t.Fatal(d)
 			}
-			if got.ID.ValueString() != tc.wantToken || got.AccessToken.ValueString() != tc.wantToken || got.AppName.ValueString() != tc.wantName {
-				t.Errorf("imported id %v, access_token %v, app_name %v; want id and access_token %s, app_name %s", got.ID, got.AccessToken, got.AppName, tc.wantToken, tc.wantName)
+			if got.AppName.ValueString() != tc.wantName || got.TokenSHA256.ValueString() != apiKeySHA256(tc.wantToken) {
+				t.Errorf("imported app_name %v, access_token_sha256 %v; want %s and the SHA-256 of %s", got.AppName, got.TokenSHA256, tc.wantName, tc.wantToken)
+			}
+			// Only an import by the token itself keeps the token in state.
+			if tc.importID == tc.wantToken {
+				if got.ID.ValueString() != tc.wantToken || got.AccessToken.ValueString() != tc.wantToken || !got.StoreToken.ValueBool() {
+					t.Errorf("imported id %v, access_token %v, store_access_token %v; want the token stored", got.ID, got.AccessToken, got.StoreToken)
+				}
+			} else if !got.AccessToken.IsNull() || got.StoreToken.ValueBool() || got.ID.ValueString() != "sha256:"+apiKeySHA256(tc.wantToken) {
+				t.Errorf("imported id %v, access_token %v, store_access_token %v; want only the SHA-256", got.ID, got.AccessToken, got.StoreToken)
 			}
 		})
 	}
