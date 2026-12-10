@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -315,8 +316,12 @@ func (r *APIKeyResource) Delete(ctx context.Context, req resource.DeleteRequest,
 	}
 }
 
-// ImportState takes the access token of the key or, when no key has that
-// token, its app name. Read fills in the rest from the access token.
+// ImportState takes the access token of the key, `sha256:` and the token's
+// SHA-256, or, when no key has that token, its app name. Imported by its
+// token, state keeps the token; imported any other way, state keeps only its
+// SHA-256, as with store_access_token false, so the token reaches neither the
+// import's plan nor state. A configuration that stores the token then plans
+// an in-place update that reads it.
 func (r *APIKeyResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	keys, err := r.client.GetAPIKeys(ctx)
 	if err != nil {
@@ -330,19 +335,24 @@ func (r *APIKeyResource) ImportState(ctx context.Context, req resource.ImportSta
 		return
 	}
 
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), key.AccessToken)...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("access_token"), key.AccessToken)...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("app_name"), key.AppName)...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("access_token_sha256"), apiKeySHA256(key.AccessToken))...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("store_access_token"), true)...)
+	data := APIKeyResourceModel{StoreToken: types.BoolValue(req.ID == key.AccessToken)}
+	data.setKey(*key)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
-// importedAPIKey returns the key whose access token is id, else the only key
+// importedAPIKey returns the key whose access token is id, the key whose
+// token has the SHA-256 after a `sha256:` prefix, else the only key
 // whose app name is id. Without one it returns nil and what is wrong, which
 // never contains an access token.
 func importedAPIKey(keys []client.APIKey, id string) (*client.APIKey, string) {
 	if i := slices.IndexFunc(keys, func(k client.APIKey) bool { return k.AccessToken == id }); i >= 0 {
 		return &keys[i], ""
+	}
+	if sum, ok := strings.CutPrefix(id, "sha256:"); ok {
+		if i := slices.IndexFunc(keys, func(k client.APIKey) bool { return apiKeySHA256(k.AccessToken) == sum }); i >= 0 {
+			return &keys[i], ""
+		}
+		return nil, fmt.Sprintf("No API key has an access token with the SHA-256 %s.", sum)
 	}
 
 	var named []*client.APIKey

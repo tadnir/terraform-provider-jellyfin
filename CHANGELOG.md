@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `jellyfin_plugin_configuration`: `merge`, which merges `configuration_json` into the plugin's current configuration instead of replacing it, so keys set outside Terraform are kept.
 - `jellyfin_plugin_configuration`: write-only `configuration_json_wo` and `configuration_json_wo_version`, a JSON object merged into `configuration_json` on every write and never stored in plan or state, for secrets such as an OIDC client secret (Terraform 1.11+).
 - `jellyfin_api_key`: `store_access_token` (default `true`). When false, state keeps only the token's SHA-256 in the new `access_token_sha256` attribute; changing it keeps the key.
+- `jellyfin_api_key`: import by `sha256:<hex>` of the token. An import by app name or SHA-256 keeps only the token's SHA-256 in state, so the token reaches neither the import's plan nor state; a configuration that stores the token reads it in the update after.
 - `jellyfin_api_key` ephemeral resource: reads an existing key's access token by `access_token_sha256` or `app_name` without storing it in plan or state (Terraform 1.10+).
 
 ## [0.9.0] - 2026-11-04

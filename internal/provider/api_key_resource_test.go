@@ -45,8 +45,10 @@ resource "jellyfin_api_key" "test" {
 				ResourceName:                         "jellyfin_api_key.test",
 				ImportState:                          true,
 				ImportStateVerify:                    true,
-				ImportStateVerifyIdentifierAttribute: "access_token",
+				ImportStateVerifyIdentifierAttribute: "access_token_sha256",
 				ImportStateId:                        "terraform-test-key",
+				// Imported by app name, state keeps only the token's SHA-256.
+				ImportStateVerifyIgnore: []string{"id", "access_token", "store_access_token"},
 			},
 		},
 	})
