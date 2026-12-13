@@ -86,14 +86,16 @@ func (r *PluginConfigurationResource) Schema(_ context.Context, _ resource.Schem
 					"Jellyfin replaces the plugin's whole configuration with it, so a key it leaves out takes the plugin's default, " +
 					"and only the keys it names are compared with what the server holds: a key added outside Terraform, " +
 					"such as an SSO provider added on the plugin's page, plans no change, and the next update removes it. " +
-					"An import reads every key.",
+					"An import reads none of the plugin's keys, so values the plugin holds, secrets among them, stay out of plan and state; " +
+					"the plan after an import shows every key `configuration_json` names as a change, and the first apply writes them.",
 				MarkdownDescription: "The plugin configuration as a JSON string. " +
 					"For SSO-Auth, this would include SAML/OIDC configuration. " +
 					"This allows universal configuration of any plugin. " +
 					"Jellyfin replaces the plugin's whole configuration with it, so a key it leaves out takes the plugin's default, " +
 					"and only the keys it names are compared with what the server holds: a key added outside Terraform, " +
 					"such as an SSO provider added on the plugin's page, plans no change, and the next update removes it. " +
-					"An import reads every key.",
+					"An import reads none of the plugin's keys, so values the plugin holds, secrets among them, stay out of plan and state; " +
+					"the plan after an import shows every key `configuration_json` names as a change, and the first apply writes them.",
 				Required:   true,
 				CustomType: jsontypes.NormalizedType{},
 			},
@@ -174,8 +176,14 @@ func (r *PluginConfigurationResource) Read(ctx context.Context, req resource.Rea
 		return
 	}
 
-	// An import has no configuration yet, and reads the whole of it.
-	served, err := servedConfiguration(configJSON, data.Configuration.ValueString())
+	// An import has no configuration yet. It reads none of the plugin's keys,
+	// which may hold secrets, such as an SSO client secret: they would show
+	// in the plan and stay in state until the first apply.
+	managed := data.Configuration.ValueString()
+	if managed == "" {
+		managed = "{}"
+	}
+	served, err := servedConfiguration(configJSON, managed)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to read plugin configuration", err.Error())
 		return
@@ -336,12 +344,8 @@ func mergeObjects(base, over map[string]any) map[string]any {
 // keeping only the keys managed has at each level of its objects. Jellyfin
 // replaces a plugin's whole configuration with the one posted and serves
 // every key back, a key the configuration leaves out with its default, so
-// only the keys the configuration names say whether the server kept it. An
-// empty managed, as on an import, keeps every key.
+// only the keys the configuration names say whether the server kept it.
 func servedConfiguration(served, managed string) (string, error) {
-	if managed == "" {
-		return normalizeJSON(served)
-	}
 	servedValue, err := decodeJSON(served)
 	if err != nil {
 		return "", fmt.Errorf("parsing the served configuration: %w", err)

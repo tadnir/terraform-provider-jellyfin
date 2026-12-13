@@ -45,6 +45,9 @@ func TestAccPluginConfigurationResource(t *testing.T) {
 				ImportState:     true,
 				ImportStateKind: resource.ImportBlockWithID,
 				ImportStateId:   dashedID,
+				// An import reads none of the plugin's keys, so it plans an
+				// update of the ones the configuration names.
+				ExpectNonEmptyPlan: true,
 			},
 			// Nor does switching the configuration to that spelling.
 			{

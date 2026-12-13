@@ -92,7 +92,7 @@ resource "jellyfin_plugin_configuration" "sso_auth_merged" {
 
 ### Required
 
-- `configuration_json` (String) The plugin configuration as a JSON string. For SSO-Auth, this would include SAML/OIDC configuration. This allows universal configuration of any plugin. Jellyfin replaces the plugin's whole configuration with it, so a key it leaves out takes the plugin's default, and only the keys it names are compared with what the server holds: a key added outside Terraform, such as an SSO provider added on the plugin's page, plans no change, and the next update removes it. An import reads every key.
+- `configuration_json` (String) The plugin configuration as a JSON string. For SSO-Auth, this would include SAML/OIDC configuration. This allows universal configuration of any plugin. Jellyfin replaces the plugin's whole configuration with it, so a key it leaves out takes the plugin's default, and only the keys it names are compared with what the server holds: a key added outside Terraform, such as an SSO provider added on the plugin's page, plans no change, and the next update removes it. An import reads none of the plugin's keys, so values the plugin holds, secrets among them, stay out of plan and state; the plan after an import shows every key `configuration_json` names as a change, and the first apply writes them.
 - `plugin_id` (String) The plugin ID (GUID), with or without dashes. Both spellings name the same plugin, so switching between them plans no change.
 
 ### Optional
