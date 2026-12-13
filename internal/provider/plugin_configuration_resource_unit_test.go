@@ -9,7 +9,6 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework-jsontypes/jsontypes"
@@ -150,14 +149,19 @@ func TestUnitPluginConfigurationReadsBackTheKeysItManages(t *testing.T) {
 		t.Errorf("refreshed configuration_json = %s, want the configured %s", got.Configuration.ValueString(), configured)
 	}
 
-	// An import has no configuration to follow and reads every key.
+	// An import has no configuration to follow and reads none of the keys,
+	// which may hold secrets.
+	stored = `{"Server": "https://mb.example", "ClientSecret": "s3cret"}`
 	imported := tfsdk.State{Schema: s, Raw: null}
 	if d := imported.SetAttribute(ctx, path.Root("plugin_id"), types.StringValue("mb")); d.HasError() {
 		t.Fatal(d)
 	}
 	read = resource.ReadResponse{State: imported}
 	r.Read(ctx, resource.ReadRequest{State: imported}, &read)
-	if d := read.State.Get(ctx, &got); d.HasError() || !strings.Contains(got.Configuration.ValueString(), "RateLimit") {
-		t.Errorf("imported configuration_json = %s (%v), want every served key", got.Configuration.ValueString(), d)
+	if read.Diagnostics.HasError() {
+		t.Fatal(read.Diagnostics)
+	}
+	if d := read.State.Get(ctx, &got); d.HasError() || got.Configuration.ValueString() != "{}" {
+		t.Errorf("imported configuration_json = %s (%v), want {}", got.Configuration.ValueString(), d)
 	}
 }
